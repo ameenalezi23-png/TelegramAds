@@ -1,0 +1,22 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/dex.js": {
+      "includeFiles": "public/**"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/dex.js"
+    },
+    {
+      "source": "/webhook/telegram",
+      "destination": "/api/dex.js"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/api/dex.js"
+    }
+  ]
+}
