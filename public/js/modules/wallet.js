@@ -1,0 +1,1642 @@
+import { t, getCurrentLanguage } from "/js/language/i18n.js";
+import {
+  showToast,
+  showAlert,
+  formatUsd,
+  formatDate,
+  getTransactionIcon,
+  getTransactionTypeLabel,
+  copyToClipboard
+} from "/js/modules/ui.js";
+import {
+  requestApi,
+  fetchLiveStats,
+  fetchWalletOverview,
+  getDepositHistory,
+  getWithdrawalHistory,
+  updateTrc20Address,
+  createDepositRequest,
+  createWithdrawalRequest
+} from "/js/modules/api.js";
+
+const STEP_ORDER = [
+  { key: "submitted", labelKey: "withdrawStepSubmitted", fallback: "Request Received" },
+  { key: "under_review", labelKey: "withdrawStepUnderReview", fallback: "Security Review" },
+  { key: "trc20_broadcast", labelKey: "withdrawStepTrc20Broadcast", fallback: "TRC20 Broadcast" },
+  { key: "completed", labelKey: "withdrawStepCompleted", fallback: "Completed" }
+];
+
+const POSITIVE_TX_TYPES = new Set([
+  "deposit",
+  "earning",
+  "referral_commission",
+  "campaign_refund",
+  "budget_reward"
+]);
+
+const LIVE_STATS_POLL_INTERVAL_MS = 15 * 1000;
+const DEFAULT_WITHDRAWAL_FEE_USD = 3;
+const DEFAULT_MIN_WITHDRAWAL_USD = 30;
+const FORCE_SYNC_OPTIONS = Object.freeze({ forceSync: true });
+
+let activeUserId = null;
+let activeBotUsername = "adTelega_bot";
+let latestInvitePayload = null;
+let latestAdvertiserBalance = 0;
+let activeWalletRules = {
+  withdrawalFeeUsd: DEFAULT_WITHDRAWAL_FEE_USD,
+  minWithdrawalUsd: DEFAULT_MIN_WITHDRAWAL_USD
+};
+let liveStatsIntervalId = null;
+let liveStatsVisibilityBound = false;
+let externalWalletEventBound = false;
+
+// حالة السجلات عند الطلب فقط — لا يتم عرض أي شيء تلقائياً دون ضغط الزر
+let activeHistoryTab = null; // null | "deposits" | "withdrawals"
+let cachedDeposits = [];
+let cachedWithdrawals = [];
+let hasLoadedDeposits = false;
+let hasLoadedWithdrawals = false;
+
+// حالة مكافآت استهلاك الميزانية للمعلن
+let activeBudgetRewardFilter = "all"; // "all" | "pending" | "claimable" | "claimed"
+let latestBudgetRewardsPayload = null;
+let claimingCampaignIds = new Set();
+
+export function getAdvertiserAvailableBalance() {
+  const num = Number(latestAdvertiserBalance);
+  return Number.isFinite(num) ? Math.max(0, num) : 0;
+}
+
+export function checkCampaignBudgetAvailability(budgetUsd) {
+  const budget = Number(budgetUsd);
+  const available = getAdvertiserAvailableBalance();
+  if (!Number.isFinite(budget) || budget <= 0) {
+    return { ok: false, available, required: 0, shortfall: 0 };
+  }
+  if (available + 1e-9 < budget) {
+    return {
+      ok: false,
+      available,
+      required: budget,
+      shortfall: Number((budget - available).toFixed(2))
+    };
+  }
+  return { ok: true, available, required: budget, shortfall: 0 };
+}
+
+function resolveWithdrawalFeeUsd(rules = activeWalletRules) {
+  const rawFee = Number(rules?.withdrawalFeeUsd);
+  return Number.isFinite(rawFee) && rawFee >= 0 ? rawFee : DEFAULT_WITHDRAWAL_FEE_USD;
+}
+
+function resolveMinWithdrawalUsd(rules = activeWalletRules) {
+  const rawMin = Number(rules?.minWithdrawalUsd);
+  return Number.isFinite(rawMin) && rawMin > 0 ? rawMin : DEFAULT_MIN_WITHDRAWAL_USD;
+}
+
+function updateWalletRulesCache(rules) {
+  if (!rules || typeof rules !== "object") return;
+  activeWalletRules = {
+    ...activeWalletRules,
+    ...rules,
+    withdrawalFeeUsd: resolveWithdrawalFeeUsd(rules),
+    minWithdrawalUsd: resolveMinWithdrawalUsd(rules)
+  };
+}
+
+function updateWithdrawNetPreview(amountValue, rules = activeWalletRules) {
+  const netPreview = document.getElementById("withdrawNetPreview");
+  if (!netPreview) return;
+  const val = Number(amountValue);
+  const feeUsd = resolveWithdrawalFeeUsd(rules);
+  const net = Number.isFinite(val) && val > feeUsd ? Number((val - feeUsd).toFixed(2)) : 0;
+  netPreview.textContent = formatMoney(net);
+}
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeTranslate(key, fallback = "", params = null) {
+  try {
+    if (typeof t === "function") {
+      const result = params ? t(key, params) : t(key);
+      if (typeof result === "string" && result.trim() !== "" && result !== key) {
+        return result;
+      }
+    }
+  } catch {
+    // تجاهل خطأ الترجمة واستخدام القيمة الاحتياطية
+  }
+  if (typeof fallback === "string" && params && typeof params === "object") {
+    return Object.entries(params).reduce(
+      (acc, [k, v]) => acc.replace(new RegExp(`\\{${k}\\}`, "g"), String(v ?? "")),
+      fallback
+    );
+  }
+  return fallback;
+}
+
+function formatMoney(amount) {
+  if (typeof formatUsd === "function") {
+    return formatUsd(amount);
+  }
+  const num = Number(amount ?? 0);
+  return `$${Number.isFinite(num) ? num.toFixed(2) : "0.00"}`;
+}
+
+function formatTimestamp(dateVal) {
+  if (!dateVal) return "";
+  if (typeof formatDate === "function") {
+    return formatDate(dateVal);
+  }
+  try {
+    return new Date(dateVal).toLocaleString();
+  } catch {
+    return String(dateVal);
+  }
+}
+
+function getTxIcon(type) {
+  if (typeof getTransactionIcon === "function") {
+    return getTransactionIcon(type);
+  }
+  if (type === "deposit") return "⬇️";
+  if (type === "withdrawal") return "⬆️";
+  if (type === "earning" || type === "referral_commission") return "💰";
+  if (type === "campaign_refund") return "↩️";
+  if (type === "budget_reward") return "🎁";
+  return "•";
+}
+
+function getTxLabel(type) {
+  if (type === "budget_reward") {
+    return safeTranslate("budgetRewardTxLabel", "Budget Consumption Reward");
+  }
+  if (typeof getTransactionTypeLabel === "function") {
+    return getTransactionTypeLabel(type);
+  }
+  return String(type || "Transaction");
+}
+
+function getStatusLabel(status) {
+  const normalized = String(status || "").trim().toLowerCase();
+  if (!normalized) return "";
+  const statusKeyMap = {
+    pending: { key: "statusPending", fallback: "Pending" },
+    processing: { key: "statusProcessing", fallback: "Processing" },
+    approved: { key: "statusApproved", fallback: "Approved" },
+    completed: { key: "statusCompleted", fallback: "Completed" },
+    rejected: { key: "statusRejected", fallback: "Rejected" },
+    failed: { key: "statusFailed", fallback: "Failed" },
+    cancelled: { key: "statusCancelled", fallback: "Cancelled" },
+    canceled: { key: "statusCancelled", fallback: "Cancelled" },
+    claimed: { key: "rewardStatusClaimed", fallback: "Claimed" },
+    claimable: { key: "rewardStatusClaimable", fallback: "Claimable" }
+  };
+  const entry = statusKeyMap[normalized];
+  if (entry) {
+    return safeTranslate(entry.key, entry.fallback);
+  }
+  return String(status);
+}
+
+function normalizeRefCode(rawId) {
+  return String(rawId || "guest")
+    .trim()
+    .replace(/^ref_/i, "");
+}
+
+function resolveBotUsername(getBotUsername) {
+  const raw =
+    (typeof getBotUsername === "function" ? getBotUsername() : getBotUsername) ||
+    latestInvitePayload?.botUsername ||
+    activeBotUsername ||
+    window.__TELEGA_META__?.botUsername ||
+    window.TELEGA_BOT_USERNAME ||
+    "adTelega_bot";
+  const cleaned = String(raw).replace(/^@/, "").trim() || "adTelega_bot";
+  activeBotUsername = cleaned;
+  return cleaned;
+}
+
+export function buildUnifiedReferralLink(userId, getBotUsername) {
+  if (
+    latestInvitePayload?.referralLink &&
+    (!userId || String(userId) === String(activeUserId))
+  ) {
+    return latestInvitePayload.referralLink;
+  }
+  const refCode = normalizeRefCode(userId || activeUserId || "guest");
+  const cleanBot = resolveBotUsername(getBotUsername);
+  return `https://t.me/${cleanBot}?start=ref_${encodeURIComponent(refCode)}`;
+}
+
+function buildReferralShareMessage(referralLink) {
+  const headline = safeTranslate(
+    "referralShareHeadline",
+    "🌟 Join the TG Ads network and achieve your advertising success!"
+  );
+  const subline = safeTranslate(
+    "referralShareSubline",
+    "🚀 Monetize your channels or launch targeted ad campaigns with ease."
+  );
+
+  const brandWord = "TG Ads";
+  const formattedHeadline = headline.includes(brandWord)
+    ? headline.replace(brandWord, `<a href="${escapeHtml(referralLink)}">${brandWord}</a>`)
+    : `${escapeHtml(headline)} <a href="${escapeHtml(referralLink)}">${brandWord}</a>`;
+
+  const htmlText =
+    latestInvitePayload?.inviteHtml || `${formattedHeadline}\n${escapeHtml(subline)}`;
+  const plainText =
+    latestInvitePayload?.invitePlainText || `${headline}\n${subline}`;
+
+  return { plainText, htmlText };
+}
+
+export function setInvitePayloadCache(invitePayload) {
+  if (!invitePayload || typeof invitePayload !== "object") return;
+  latestInvitePayload = invitePayload;
+  if (invitePayload.botUsername) {
+    activeBotUsername =
+      String(invitePayload.botUsername).replace(/^@/, "").trim() || activeBotUsername;
+  }
+}
+
+async function fetchLatestInviteFromServer(userId) {
+  try {
+    const lang =
+      (typeof getCurrentLanguage === "function" ? getCurrentLanguage() : "") ||
+      document.documentElement.lang ||
+      "ar";
+    const targetUserId = userId || activeUserId || "";
+    const query = new URLSearchParams({ lang });
+    if (targetUserId) {
+      query.set("userId", String(targetUserId));
+    }
+    const data = await requestApi(`/referrals/invite?${query.toString()}`, {
+      method: "GET",
+      headers: targetUserId ? { "x-user-id": String(targetUserId) } : {}
+    });
+    if (data?.referralLink) {
+      setInvitePayloadCache(data);
+      return data;
+    }
+  } catch {
+    // الاعتماد على البناء المحلي الموحّد عند تعذر الاتصال
+  }
+  return latestInvitePayload;
+}
+
+export async function triggerReferralShare(userId, getBotUsername) {
+  try {
+    const uid = userId || activeUserId || "guest";
+    const refCode = normalizeRefCode(uid);
+    const cleanBot = resolveBotUsername(getBotUsername);
+
+    if (!latestInvitePayload) {
+      await fetchLatestInviteFromServer(uid);
+    }
+
+    const referralLink = buildUnifiedReferralLink(uid, cleanBot);
+    const { plainText } = buildReferralShareMessage(referralLink);
+    const tgWebApp = window.Telegram && window.Telegram.WebApp;
+    const chatTypes = ["users", "groups", "supergroups", "channels"];
+
+    if (tgWebApp && typeof tgWebApp.switchInlineQuery === "function") {
+      const inlinePayload = `ref_${refCode}`;
+      try {
+        tgWebApp.switchInlineQuery(inlinePayload, chatTypes);
+        return;
+      } catch {
+        try {
+          tgWebApp.switchInlineQuery(inlinePayload);
+          return;
+        } catch {
+          // المتابعة إلى الخيار الاحتياطي
+        }
+      }
+    }
+
+    const fallbackShareUrl = `https://t.me/share/url?url=${encodeURIComponent(
+      referralLink
+    )}&text=${encodeURIComponent(plainText)}`;
+
+    if (tgWebApp && typeof tgWebApp.openTelegramLink === "function") {
+      tgWebApp.openTelegramLink(fallbackShareUrl);
+      return;
+    }
+
+    window.open(fallbackShareUrl, "_blank", "noopener,noreferrer");
+  } catch (err) {
+    notify(err?.message || safeTranslate("shareReferralFailed", "Unable to share referral link"), "error");
+  }
+}
+
+function notify(message, type = "info") {
+  if (!message) return;
+  if (typeof showAlert === "function") {
+    showAlert(message, type);
+    return;
+  }
+  if (typeof showToast === "function") {
+    showToast(message);
+  }
+}
+
+function setToggleButtonState(btn, expanded) {
+  if (!btn) return;
+  btn.classList.toggle("active", expanded);
+  btn.setAttribute("aria-expanded", String(expanded));
+}
+
+function bindOnceClick(el, onClick) {
+  if (!el || el.dataset.bound) return;
+  el.dataset.bound = "true";
+  el.addEventListener("click", onClick);
+}
+
+function bindDelegatedToggleButtons(selector, getTargetValue, onTrigger) {
+  document.querySelectorAll(selector).forEach((btn) => {
+    bindOnceClick(btn, () => {
+      const target = getTargetValue ? getTargetValue(btn) : null;
+      onTrigger(target);
+    });
+  });
+}
+
+function getRewardStatusMeta(status) {
+  const normalized = String(status || "pending").toLowerCase();
+  if (normalized === "claimed") {
+    return {
+      key: "claimed",
+      label: safeTranslate("rewardStatusClaimed", "Already Claimed"),
+      badgeClass: "completed"
+    };
+  }
+  if (normalized === "claimable") {
+    return {
+      key: "claimable",
+      label: safeTranslate("rewardStatusClaimable", "Ready to Claim"),
+      badgeClass: "approved"
+    };
+  }
+  return {
+    key: "pending",
+    label: safeTranslate("rewardStatusPending", "Pending"),
+    badgeClass: "pending"
+  };
+}
+
+function computeBudgetRewardFallback(budgetUsd, spentUsd) {
+  const safeBudget = Number(budgetUsd) || 0;
+  const safeSpent = Number(spentUsd) || 0;
+  let rewardPercentage = 5;
+  let rewardRate = 0.05;
+  if (safeBudget >= 1000) {
+    rewardPercentage = 20;
+    rewardRate = 0.2;
+  } else if (safeBudget >= 100) {
+    rewardPercentage = 10;
+    rewardRate = 0.1;
+  }
+  const rewardAmountUsd = Number((safeBudget * rewardRate).toFixed(2));
+  const status = safeBudget > 0 && safeSpent >= safeBudget ? "claimable" : "pending";
+  return {
+    rewardPercentage,
+    rewardAmountUsd,
+    status
+  };
+}
+
+function renderBudgetRewardsSection(payload, wallet = null) {
+  const container = document.getElementById("budgetRewardsContainer");
+  if (!container) return;
+
+  const rawRewards = Array.isArray(payload?.rewards) ? payload.rewards : [];
+  const rawClaims = Array.isArray(payload?.claimsHistory) ? payload.claimsHistory : [];
+
+  let pendingAmountUsd = 0;
+  let claimableAmountUsd = 0;
+  let claimedAmountUsd = 0;
+  let pendingCount = 0;
+  let claimableCount = 0;
+  let claimedCount = 0;
+
+  const defaultCampaignTitle = safeTranslate("defaultCampaignTitle", "Ad Campaign");
+
+  const normalizedRewards = rawRewards.map((item) => {
+    const budgetUsd = Number(item?.budgetUsd ?? item?.budget ?? 0);
+    const spentUsd = Number(item?.spentUsd ?? item?.spentBudget ?? 0);
+    const fallback = computeBudgetRewardFallback(budgetUsd, spentUsd);
+
+    const status = String(item?.status || fallback.status).toLowerCase();
+    const rewardPercentage = Number(item?.rewardPercentage ?? fallback.rewardPercentage);
+    const rewardAmountUsd = Number(item?.rewardAmountUsd ?? fallback.rewardAmountUsd);
+    const progressPercent = Number.isFinite(Number(item?.progressPercent))
+      ? Math.min(100, Math.max(0, Number(item.progressPercent)))
+      : budgetUsd > 0
+        ? Math.min(100, Math.max(0, Number(((spentUsd / budgetUsd) * 100).toFixed(1))))
+        : 0;
+
+    if (status === "claimed") {
+      claimedAmountUsd = Number((claimedAmountUsd + rewardAmountUsd).toFixed(2));
+      claimedCount += 1;
+    } else if (status === "claimable") {
+      claimableAmountUsd = Number((claimableAmountUsd + rewardAmountUsd).toFixed(2));
+      claimableCount += 1;
+    } else {
+      pendingAmountUsd = Number((pendingAmountUsd + rewardAmountUsd).toFixed(2));
+      pendingCount += 1;
+    }
+
+    return {
+      ...item,
+      campaignId: String(item?.campaignId || item?.id || ""),
+      campaignTitle: String(item?.campaignTitle || item?.title || item?.campaignId || defaultCampaignTitle),
+      budgetUsd,
+      spentUsd,
+      progressPercent,
+      rewardPercentage,
+      rewardAmountUsd,
+      status
+    };
+  });
+
+  if (payload?.summary && typeof payload.summary === "object") {
+    pendingAmountUsd = Number(payload.summary.pendingAmountUsd ?? pendingAmountUsd);
+    claimableAmountUsd = Number(payload.summary.claimableAmountUsd ?? claimableAmountUsd);
+    claimedAmountUsd = Number(
+      payload.summary.claimedAmountUsd ??
+        wallet?.claimedBudgetRewardsUsd ??
+        claimedAmountUsd
+    );
+    pendingCount = Number(payload.summary.pendingCount ?? pendingCount);
+    claimableCount = Number(payload.summary.claimableCount ?? claimableCount);
+    claimedCount = Number(payload.summary.claimedCount ?? claimedCount);
+  }
+
+  const summaryPendingEl = document.getElementById("budgetRewardsPendingAmount");
+  const summaryClaimableEl = document.getElementById("budgetRewardsClaimableAmount");
+  const summaryClaimedEl = document.getElementById("budgetRewardsClaimedAmount");
+  if (summaryPendingEl) summaryPendingEl.textContent = formatMoney(pendingAmountUsd);
+  if (summaryClaimableEl) summaryClaimableEl.textContent = formatMoney(claimableAmountUsd);
+  if (summaryClaimedEl) summaryClaimedEl.textContent = formatMoney(claimedAmountUsd);
+
+  const visibleRewards =
+    activeBudgetRewardFilter === "all"
+      ? normalizedRewards
+      : normalizedRewards.filter((r) => r.status === activeBudgetRewardFilter);
+
+  const filterButtonsHtml = [
+    {
+      key: "all",
+      label: safeTranslate("filterAllWithCount", `All (${normalizedRewards.length})`, {
+        count: normalizedRewards.length
+      })
+    },
+    {
+      key: "pending",
+      label: safeTranslate("filterPendingWithCount", `Pending (${pendingCount})`, {
+        count: pendingCount
+      })
+    },
+    {
+      key: "claimable",
+      label: safeTranslate("filterClaimableWithCount", `Claimable (${claimableCount})`, {
+        count: claimableCount
+      })
+    },
+    {
+      key: "claimed",
+      label: safeTranslate("filterClaimedWithCount", `Claimed (${claimedCount})`, {
+        count: claimedCount
+      })
+    }
+  ]
+    .map(
+      (tab) => `
+      <button
+        type="button"
+        class="btn btn-sm ${activeBudgetRewardFilter === tab.key ? "btn-primary active" : "btn-secondary"}"
+        data-budget-reward-filter="${escapeHtml(tab.key)}"
+      >
+        ${escapeHtml(tab.label)}
+      </button>
+    `
+    )
+    .join("");
+
+  const budgetLabel = escapeHtml(safeTranslate("budgetLabel", "Budget"));
+  const spentLabel = escapeHtml(safeTranslate("spentLabel", "Spent"));
+  const rewardLabel = escapeHtml(safeTranslate("rewardLabel", "Reward"));
+  const claimBtnText = safeTranslate("claimRewardToBalance", "Add Reward to Balance");
+  const claimingBtnText = safeTranslate("claimingReward", "Adding...");
+  const claimedAtLabel = escapeHtml(safeTranslate("claimedAtLabel", "Claimed at:"));
+
+  const cardsHtml =
+    visibleRewards.length === 0
+      ? `<p class="muted-note">${escapeHtml(
+          safeTranslate("noBudgetRewardsInFilter", "No budget rewards in this section right now.")
+        )}</p>`
+      : visibleRewards
+          .map((item) => {
+            const meta = getRewardStatusMeta(item.status);
+            const isClaimable = item.status === "claimable";
+            const isClaiming = claimingCampaignIds.has(item.campaignId);
+            const buttonLabel = isClaiming ? claimingBtnText : claimBtnText;
+
+            return `
+              <div class="list-item budget-reward-item" data-campaign-id="${escapeHtml(item.campaignId)}">
+                <div class="item-top">
+                  <div>
+                    <strong>${escapeHtml(item.campaignTitle)}</strong>
+                    <div class="muted-label" style="font-size:0.8rem;margin-top:2px;">
+                      ${budgetLabel}: ${escapeHtml(formatMoney(item.budgetUsd))} • ${spentLabel}: ${escapeHtml(
+                        formatMoney(item.spentUsd)
+                      )} (${escapeHtml(String(item.progressPercent))}%)
+                    </div>
+                  </div>
+                  <span class="badge ${escapeHtml(meta.badgeClass)}">${escapeHtml(meta.label)}</span>
+                </div>
+                <div class="card-header-row" style="margin-top:8px;align-items:center;">
+                  <div>
+                    <span>${rewardLabel}: <strong>${escapeHtml(
+                      formatMoney(item.rewardAmountUsd)
+                    )}</strong></span>
+                    <span class="muted-label" style="font-size:0.8rem;"> (${escapeHtml(
+                      String(item.rewardPercentage)
+                    )}%)</span>
+                  </div>
+                  ${
+                    isClaimable
+                      ? `<button
+                          type="button"
+                          class="btn btn-primary btn-sm"
+                          data-claim-budget-reward="${escapeHtml(item.campaignId)}"
+                          ${isClaiming ? "disabled" : ""}
+                        >
+                          ${escapeHtml(buttonLabel)}
+                        </button>`
+                      : ""
+                  }
+                </div>
+                ${
+                  item.status === "claimed" && item.claimedAt
+                    ? `<div class="muted-label" style="font-size:0.78rem;margin-top:6px;">
+                        ${claimedAtLabel} ${escapeHtml(formatTimestamp(item.claimedAt))}
+                      </div>`
+                    : ""
+                }
+              </div>
+            `;
+          })
+          .join("");
+
+  const claimsHistoryHeading = escapeHtml(
+    safeTranslate("budgetRewardClaimsHistoryTitle", "Claimed Rewards History")
+  );
+
+  const claimsHistoryHtml =
+    rawClaims.length > 0
+      ? `
+        <div class="budget-reward-claims-log" style="margin-top:12px;">
+          <div class="muted-label" style="font-size:0.82rem;margin-bottom:6px;">
+            <strong>${claimsHistoryHeading}</strong>
+          </div>
+          ${rawClaims
+            .slice(0, 10)
+            .map((cl) => {
+              const titleStr = escapeHtml(
+                cl?.campaignTitle || cl?.campaignId || defaultCampaignTitle
+              );
+              const amtStr = escapeHtml(
+                formatMoney(cl?.rewardAmountUsd ?? cl?.amountUsd ?? 0)
+              );
+              const pctStr = escapeHtml(String(cl?.rewardPercentage ?? ""));
+              const dateStr = escapeHtml(formatTimestamp(cl?.claimedAt || cl?.createdAt));
+              const claimedBadgeText = escapeHtml(getStatusLabel("claimed"));
+              return `
+                <div class="tx-item">
+                  <div class="tx-left">
+                    <div class="tx-icon" aria-hidden="true">🎁</div>
+                    <div>
+                      <div class="tx-title">${titleStr} ${pctStr ? `(${pctStr}%)` : ""}</div>
+                      <div class="tx-sub">${dateStr}</div>
+                    </div>
+                  </div>
+                  <div class="tx-right">
+                    <div><strong>+${amtStr}</strong></div>
+                    <span class="badge completed">${claimedBadgeText}</span>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `
+      : "";
+
+  const pendingPillLabel = escapeHtml(safeTranslate("rewardStatusPending", "Pending"));
+  const claimablePillLabel = escapeHtml(safeTranslate("rewardStatusClaimable", "Claimable"));
+  const claimedPillLabel = escapeHtml(safeTranslate("rewardStatusClaimed", "Claimed"));
+
+  container.innerHTML = `
+    <div class="budget-rewards-summary-bar" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+      <span class="pill">${pendingPillLabel}: ${escapeHtml(formatMoney(pendingAmountUsd))}</span>
+      <span class="pill">${claimablePillLabel}: ${escapeHtml(formatMoney(claimableAmountUsd))}</span>
+      <span class="pill">${claimedPillLabel}: ${escapeHtml(formatMoney(claimedAmountUsd))}</span>
+    </div>
+    <div class="budget-rewards-filters" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+      ${filterButtonsHtml}
+    </div>
+    <div class="budget-rewards-list">
+      ${cardsHtml}
+    </div>
+    ${claimsHistoryHtml}
+  `;
+}
+
+export async function claimBudgetRewardForCampaign(campaignId, onRefresh = null) {
+  const safeCampaignId = String(campaignId || "").trim();
+  if (!safeCampaignId) {
+    notify(safeTranslate("invalidCampaignId", "Invalid campaign ID"), "error");
+    return null;
+  }
+
+  if (claimingCampaignIds.has(safeCampaignId)) {
+    return null;
+  }
+
+  claimingCampaignIds.add(safeCampaignId);
+  if (latestBudgetRewardsPayload) {
+    renderBudgetRewardsSection(latestBudgetRewardsPayload);
+  }
+
+  try {
+    const uid = activeUserId || "";
+    const response = await requestApi("/wallet/budget-rewards/claim", {
+      method: "POST",
+      headers: uid ? { "x-user-id": String(uid) } : {},
+      body: JSON.stringify({ campaignId: safeCampaignId })
+    });
+
+    if (response?.wallet) {
+      renderBalances(response.wallet);
+    } else if (typeof response?.newBalanceUsd === "number") {
+      renderBalances({
+        balanceUsd: response.newBalanceUsd,
+        advertiserBalance: response.newBalanceUsd
+      });
+    }
+
+    if (latestBudgetRewardsPayload && Array.isArray(latestBudgetRewardsPayload.rewards)) {
+      const nowIso = response?.claimedAt || new Date().toISOString();
+      const updatedRewards = latestBudgetRewardsPayload.rewards.map((item) => {
+        const itemId = String(item?.campaignId || item?.id || "");
+        if (itemId !== safeCampaignId) return item;
+        return {
+          ...item,
+          status: "claimed",
+          claimed: true,
+          claimedAt: nowIso,
+          claimId: response?.claimId || item?.claimId || null
+        };
+      });
+
+      const updatedClaims = Array.isArray(latestBudgetRewardsPayload.claimsHistory)
+        ? [
+            {
+              id: response?.claimId || `rwclaim_${Date.now()}`,
+              campaignId: safeCampaignId,
+              campaignTitle:
+                response?.campaignTitle ||
+                updatedRewards.find((r) => String(r?.campaignId || "") === safeCampaignId)
+                  ?.campaignTitle ||
+                safeCampaignId,
+              rewardAmountUsd: Number(response?.rewardAmountUsd ?? 0),
+              rewardPercentage: Number(response?.rewardPercentage ?? 0),
+              claimedAt: nowIso,
+              createdAt: nowIso
+            },
+            ...latestBudgetRewardsPayload.claimsHistory
+          ]
+        : latestBudgetRewardsPayload.claimsHistory;
+
+      latestBudgetRewardsPayload = {
+        ...latestBudgetRewardsPayload,
+        summary: null,
+        rewards: updatedRewards,
+        claimsHistory: updatedClaims
+      };
+      renderBudgetRewardsSection(latestBudgetRewardsPayload, response?.wallet || null);
+    }
+
+    if (response?.transaction) {
+      const txListEl = document.getElementById("transactions-list");
+      const recentEl = document.getElementById("recentTransactionsList");
+      if (txListEl || recentEl) {
+        await refreshWallet(uid).catch(() => {});
+      }
+    }
+
+    if (typeof onRefresh === "function") {
+      await onRefresh().catch(() => {});
+    }
+
+    const claimedAmtStr = formatMoney(response?.rewardAmountUsd ?? 0);
+    notify(
+      safeTranslate(
+        "budgetRewardClaimedSuccess",
+        `Budget consumption reward (${claimedAmtStr}) has been added to your balance`,
+        { amount: claimedAmtStr }
+      ),
+      "success"
+    );
+
+    return response;
+  } catch (err) {
+    notify(
+      err?.message || safeTranslate("budgetRewardClaimFailed", "Unable to add reward to balance"),
+      "error"
+    );
+    return null;
+  } finally {
+    claimingCampaignIds.delete(safeCampaignId);
+    if (latestBudgetRewardsPayload) {
+      renderBudgetRewardsSection(latestBudgetRewardsPayload);
+    }
+  }
+}
+
+function bindBudgetRewardsEvents(triggerRefresh) {
+  const container = document.getElementById("budgetRewardsContainer");
+  if (!container || container.dataset.bound) return;
+  container.dataset.bound = "true";
+
+  container.addEventListener("click", (event) => {
+    const filterBtn = event.target.closest("[data-budget-reward-filter]");
+    if (filterBtn) {
+      const nextFilter = String(filterBtn.getAttribute("data-budget-reward-filter") || "all");
+      activeBudgetRewardFilter = nextFilter;
+      if (latestBudgetRewardsPayload) {
+        renderBudgetRewardsSection(latestBudgetRewardsPayload);
+      }
+      return;
+    }
+
+    const claimBtn = event.target.closest("[data-claim-budget-reward]");
+    if (claimBtn) {
+      const campaignId = claimBtn.getAttribute("data-claim-budget-reward");
+      claimBudgetRewardForCampaign(campaignId, triggerRefresh).catch(() => {});
+    }
+  });
+}
+
+/**
+ * التحكم المنظم في فتح/إغلاق لوحتي الشحن والسحب دون تداخل بصري
+ * @param {"deposit" | "withdraw" | null} targetPanel
+ */
+export function openWalletActionPanel(targetPanel = null) {
+  const depositPanel = document.getElementById("wallet-deposit-panel");
+  const withdrawPanel = document.getElementById("wallet-withdraw-panel");
+  const depositBtn = document.getElementById("btn-toggle-deposit-panel");
+  const withdrawBtn = document.getElementById("btn-toggle-withdraw-panel");
+
+  if (!depositPanel || !withdrawPanel) return;
+
+  const isDepositCurrentlyOpen = !depositPanel.classList.contains("hidden");
+  const isWithdrawCurrentlyOpen = !withdrawPanel.classList.contains("hidden");
+
+  let nextState = targetPanel;
+  if (
+    (targetPanel === "deposit" && isDepositCurrentlyOpen) ||
+    (targetPanel === "withdraw" && isWithdrawCurrentlyOpen)
+  ) {
+    nextState = null;
+  }
+
+  const showDeposit = nextState === "deposit";
+  const showWithdraw = nextState === "withdraw";
+
+  depositPanel.classList.toggle("hidden", !showDeposit);
+  withdrawPanel.classList.toggle("hidden", !showWithdraw);
+
+  setToggleButtonState(depositBtn, showDeposit);
+  setToggleButtonState(withdrawBtn, showWithdraw);
+
+  if (showDeposit) {
+    depositPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } else if (showWithdraw) {
+    withdrawPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+function getHistoryElements(type) {
+  if (type === "deposits") {
+    return {
+      panel: document.getElementById("wallet-deposits-history-panel"),
+      btn: document.getElementById("btn-show-deposits-history"),
+      body: document.getElementById("depositsHistoryBody"),
+      emptyText: safeTranslate("noDepositsHistory", "No deposit records found")
+    };
+  }
+  return {
+    panel: document.getElementById("wallet-withdrawals-history-panel"),
+    btn: document.getElementById("btn-show-withdrawals-history"),
+    body: document.getElementById("withdrawalsHistoryBody"),
+    emptyText: safeTranslate("noWithdrawalsHistory", "No withdrawal records found")
+  };
+}
+
+function clearHistoryDomBodies() {
+  const depBody = document.getElementById("depositsHistoryBody");
+  const wdBody = document.getElementById("withdrawalsHistoryBody");
+  if (depBody) depBody.innerHTML = "";
+  if (wdBody) wdBody.innerHTML = "";
+}
+
+/**
+ * إخفاء السجلات تماماً وإعادة ضبط الحالة حتى يضغط المستخدم على الزر المطلوب
+ * @param {{ clearCache?: boolean }} options
+ */
+export function hideWalletHistoryPanels(options = {}) {
+  const { clearCache = false } = options;
+  activeHistoryTab = null;
+
+  if (clearCache) {
+    cachedDeposits = [];
+    cachedWithdrawals = [];
+    hasLoadedDeposits = false;
+    hasLoadedWithdrawals = false;
+  }
+
+  const dep = getHistoryElements("deposits");
+  const wd = getHistoryElements("withdrawals");
+
+  if (dep.panel) dep.panel.classList.add("hidden");
+  if (wd.panel) wd.panel.classList.add("hidden");
+
+  setToggleButtonState(dep.btn, false);
+  setToggleButtonState(wd.btn, false);
+
+  clearHistoryDomBodies();
+}
+
+function renderSingleTableRowMessage(tbody, message) {
+  if (!tbody) return;
+  tbody.innerHTML = `<tr><td colspan="4">${escapeHtml(message)}</td></tr>`;
+}
+
+function renderDepositsTableRows(deposits) {
+  const { body: depBody, emptyText } = getHistoryElements("deposits");
+  if (!depBody) return;
+
+  if (!Array.isArray(deposits) || deposits.length === 0) {
+    renderSingleTableRowMessage(depBody, emptyText);
+    return;
+  }
+
+  depBody.innerHTML = deposits
+    .map((d) => {
+      const amountStr = escapeHtml(formatMoney(d?.amountUsd ?? d?.amount ?? 0));
+      const txidStr = escapeHtml(d?.txid || d?.txHash || "");
+      const rawStatus = d?.status || "";
+      const statusClass = escapeHtml(rawStatus);
+      const statusText = escapeHtml(getStatusLabel(rawStatus));
+      const dateStr = escapeHtml(formatTimestamp(d?.createdAt));
+      return `
+        <tr>
+          <td>${amountStr}</td>
+          <td><code>${txidStr}</code></td>
+          <td><span class="badge ${statusClass}">${statusText}</span></td>
+          <td>${dateStr}</td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function renderWithdrawalsTableRows(withdrawals) {
+  const { body: wdBody, emptyText } = getHistoryElements("withdrawals");
+  if (!wdBody) return;
+
+  if (!Array.isArray(withdrawals) || withdrawals.length === 0) {
+    renderSingleTableRowMessage(wdBody, emptyText);
+    return;
+  }
+
+  wdBody.innerHTML = withdrawals
+    .map((w) => {
+      const amountStr = escapeHtml(formatMoney(w?.amountUsd ?? w?.amount ?? 0));
+      const netAmountStr = escapeHtml(formatMoney(w?.netAmountUsd ?? 0));
+      const addressStr = escapeHtml(w?.trc20Address || w?.trc20WalletAddress || "");
+      const rawStatus = w?.status || "";
+      const statusClass = escapeHtml(rawStatus);
+      const statusText = escapeHtml(getStatusLabel(rawStatus));
+      return `
+        <tr>
+          <td>${amountStr}</td>
+          <td>${netAmountStr}</td>
+          <td><code>${addressStr}</code></td>
+          <td><span class="badge ${statusClass}">${statusText}</span></td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function renderHistoryLoading(type) {
+  const loadingText = safeTranslate("loading", "Loading...");
+  const { body } = getHistoryElements(type);
+  renderSingleTableRowMessage(body, loadingText);
+}
+
+async function fetchHistoryOnDemand(type, userId, force = false) {
+  const isDeposits = type === "deposits";
+  const loaded = isDeposits ? hasLoadedDeposits : hasLoadedWithdrawals;
+  const cache = isDeposits ? cachedDeposits : cachedWithdrawals;
+
+  if (!force && loaded) {
+    return cache;
+  }
+
+  const res = isDeposits ? await getDepositHistory(userId) : await getWithdrawalHistory(userId);
+  const list = Array.isArray(res) ? res : res?.[type] || [];
+
+  if (isDeposits) {
+    cachedDeposits = list;
+    hasLoadedDeposits = true;
+  } else {
+    cachedWithdrawals = list;
+    hasLoadedWithdrawals = true;
+  }
+  return list;
+}
+
+/**
+ * فتح أو تبديل أو إغلاق سجل الإيداعات أو سجل السحوبات عند الضغط على الزر فقط
+ * @param {"deposits" | "withdrawals" | null} targetType
+ * @param {{ forceRefresh?: boolean }} options
+ */
+export async function toggleWalletHistory(targetType, options = {}) {
+  const { forceRefresh = false } = options;
+
+  if (!targetType || (!forceRefresh && activeHistoryTab === targetType)) {
+    hideWalletHistoryPanels();
+    return;
+  }
+
+  activeHistoryTab = targetType;
+  const showDeposits = targetType === "deposits";
+  const showWithdrawals = targetType === "withdrawals";
+
+  const dep = getHistoryElements("deposits");
+  const wd = getHistoryElements("withdrawals");
+
+  if (dep.panel) dep.panel.classList.toggle("hidden", !showDeposits);
+  if (wd.panel) wd.panel.classList.toggle("hidden", !showWithdrawals);
+
+  setToggleButtonState(dep.btn, showDeposits);
+  setToggleButtonState(wd.btn, showWithdrawals);
+
+  const activeEl = showDeposits ? dep : wd;
+  const renderRows = showDeposits ? renderDepositsTableRows : renderWithdrawalsTableRows;
+
+  const uid = activeUserId || "";
+  if (!uid) {
+    renderRows([]);
+    return;
+  }
+
+  renderHistoryLoading(targetType);
+
+  try {
+    const items = await fetchHistoryOnDemand(targetType, uid, forceRefresh);
+    if (activeHistoryTab === targetType) {
+      renderRows(items);
+      activeEl.panel?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  } catch (err) {
+    renderRows([]);
+    notify(err?.message || safeTranslate("historyLoadFailed", "Failed to load records"), "error");
+  }
+}
+
+function bindWalletHistoryButtons() {
+  bindDelegatedToggleButtons(
+    "[data-wallet-history-trigger]",
+    (btn) => btn.getAttribute("data-wallet-history-trigger"),
+    (target) => {
+      toggleWalletHistory(target).catch(() => {});
+    }
+  );
+
+  bindDelegatedToggleButtons(
+    "[data-wallet-history-close]",
+    null,
+    () => hideWalletHistoryPanels()
+  );
+}
+
+function bindWalletActionPanels() {
+  bindDelegatedToggleButtons(
+    "[data-wallet-panel-trigger]",
+    (btn) => btn.getAttribute("data-wallet-panel-trigger"),
+    (target) => openWalletActionPanel(target)
+  );
+
+  bindDelegatedToggleButtons(
+    "[data-wallet-panel-close]",
+    null,
+    () => openWalletActionPanel(null)
+  );
+}
+
+function bindFormSubmit(formId, handler) {
+  const form = document.getElementById(formId);
+  if (!form || form.dataset.bound) return;
+  form.dataset.bound = "true";
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await handler(form);
+    } catch (err) {
+      notify(err?.message || safeTranslate("operationFailed", "An error occurred while executing the operation"), "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
+
+function renderBalances(wallet, { emitEvent = true } = {}) {
+  if (!wallet) return;
+
+  const advBalance = wallet.advertiserBalance ?? wallet.balanceUsd ?? 0;
+  const pubBalance = wallet.publisherBalance ?? wallet.availableEarningsUsd ?? 0;
+  const parsedAdvBalance = Number.isFinite(Number(advBalance)) ? Number(advBalance) : 0;
+  const balanceChanged = Math.abs(parsedAdvBalance - latestAdvertiserBalance) > 1e-9;
+  latestAdvertiserBalance = parsedAdvBalance;
+
+  const advEl = document.getElementById("advertiser-balance");
+  const pubEl = document.getElementById("publisher-balance");
+  if (advEl) advEl.textContent = formatMoney(advBalance);
+  if (pubEl) pubEl.textContent = formatMoney(pubBalance);
+
+  const wizardAdvBalanceEl = document.getElementById("wizard-advertiser-balance");
+  if (wizardAdvBalanceEl) {
+    wizardAdvBalanceEl.textContent = formatMoney(advBalance);
+  }
+
+  const campaignWalletDisplay = document.getElementById("campaign-wallet-balance-display");
+  if (campaignWalletDisplay) {
+    campaignWalletDisplay.textContent = `${formatMoney(advBalance)} USDT`;
+  }
+
+  const balanceMap = {
+    statBalanceUsd: wallet.balanceUsd ?? advBalance,
+    statAvailableEarningsUsd: wallet.availableEarningsUsd ?? pubBalance,
+    statPendingEarningsUsd: wallet.pendingEarningsUsd ?? 0,
+    statTotalEarnedUsd: wallet.totalEarnedUsd ?? 0,
+    statTotalSpentUsd: wallet.totalSpentUsd ?? 0,
+    statReferralEarningsUsd: wallet.referralEarningsUsd ?? wallet.totalReferralEarnings ?? 0
+  };
+
+  Object.entries(balanceMap).forEach(([elementId, amount]) => {
+    const el = document.getElementById(elementId);
+    if (el) {
+      el.textContent = formatMoney(amount ?? 0);
+    }
+  });
+
+  const trcInput = document.getElementById("trc20AddressInput");
+  if (trcInput && document.activeElement !== trcInput && wallet.trc20WalletAddress) {
+    trcInput.value = wallet.trc20WalletAddress;
+  }
+
+  if (emitEvent && balanceChanged) {
+    try {
+      window.dispatchEvent(
+        new CustomEvent("telega:wallet-updated", {
+          detail: { advertiserBalance: latestAdvertiserBalance, wallet, source: "wallet" }
+        })
+      );
+    } catch {
+      // تجاهل أخطاء الحدث
+    }
+  }
+}
+
+function bindExternalWalletUpdateListener() {
+  if (externalWalletEventBound || typeof window === "undefined") return;
+  externalWalletEventBound = true;
+
+  window.addEventListener("telega:wallet-updated", (event) => {
+    const detail = event?.detail;
+    if (!detail || detail.source === "wallet") return;
+
+    if (detail.rules) {
+      updateWalletRulesCache(detail.rules);
+      const withdrawAmountInput = document.getElementById("withdrawAmountInput");
+      if (withdrawAmountInput) {
+        updateWithdrawNetPreview(withdrawAmountInput.value, activeWalletRules);
+      }
+    }
+
+    if (detail.wallet && typeof detail.wallet === "object") {
+      renderBalances(detail.wallet, { emitEvent: false });
+      return;
+    }
+
+    if (typeof detail.advertiserBalance === "number" && Number.isFinite(detail.advertiserBalance)) {
+      renderBalances({ advertiserBalance: detail.advertiserBalance }, { emitEvent: false });
+      return;
+    }
+
+    if (typeof detail.balanceUsd === "number" && Number.isFinite(detail.balanceUsd)) {
+      renderBalances({ balanceUsd: detail.balanceUsd }, { emitEvent: false });
+    }
+  });
+}
+
+export async function syncLiveWalletStats(userId = "") {
+  try {
+    const targetUserId = userId || activeUserId || "";
+    if (!targetUserId) return null;
+    activeUserId = targetUserId;
+
+    const stats = await fetchLiveStats(targetUserId, FORCE_SYNC_OPTIONS);
+    if (!stats) return null;
+
+    if (stats.rules) {
+      updateWalletRulesCache(stats.rules);
+    }
+
+    if (stats.wallet) {
+      renderBalances(stats.wallet);
+    }
+
+    try {
+      window.dispatchEvent(
+        new CustomEvent("tgads:live-stats-updated", {
+          detail: stats
+        })
+      );
+    } catch {
+      // تجاهل أخطاء الحدث
+    }
+
+    return stats;
+  } catch {
+    return null;
+  }
+}
+
+function startLiveStatsPolling(userId = "") {
+  const targetUserId = userId || activeUserId || "";
+  if (targetUserId) {
+    activeUserId = targetUserId;
+  }
+
+  if (!liveStatsVisibilityBound && typeof document !== "undefined") {
+    liveStatsVisibilityBound = true;
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && activeUserId) {
+        syncLiveWalletStats(activeUserId).catch(() => {});
+      }
+    });
+  }
+
+  if (liveStatsIntervalId) {
+    clearInterval(liveStatsIntervalId);
+    liveStatsIntervalId = null;
+  }
+
+  liveStatsIntervalId = setInterval(() => {
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+      return;
+    }
+    const uid = activeUserId || targetUserId;
+    if (uid) {
+      syncLiveWalletStats(uid).catch(() => {});
+    }
+  }, LIVE_STATS_POLL_INTERVAL_MS);
+}
+
+function renderTransactionsList(transactions) {
+  const txListEl = document.getElementById("transactions-list");
+  if (!txListEl) return;
+
+  const txs = Array.isArray(transactions) ? transactions : [];
+  if (!txs.length) {
+    txListEl.innerHTML = `<div class="muted-label">—</div>`;
+    return;
+  }
+
+  txListEl.innerHTML = txs
+    .map(
+      (tx) => `
+      <div class="list-item">
+        <div class="item-top">
+          <strong>${escapeHtml(getTxLabel(tx?.type))} (${escapeHtml(tx.walletType || "")})</strong>
+          <span class="pill">${escapeHtml(formatMoney(tx.amount ?? tx.amountUsd ?? 0))}</span>
+        </div>
+        <div class="muted-label" style="font-size:0.8rem;margin-top:4px;">
+          ${escapeHtml(tx.network || "")} — ${escapeHtml(getStatusLabel(tx.status || ""))}
+        </div>
+      </div>
+    `
+    )
+    .join("");
+}
+
+function renderRecentTransactions(transactions) {
+  const container = document.getElementById("recentTransactionsList");
+  if (!container) return;
+
+  const noDataLabel = escapeHtml(safeTranslate("noData", "No data available"));
+
+  if (!Array.isArray(transactions) || transactions.length === 0) {
+    container.innerHTML = `<p class="muted-note">${noDataLabel}</p>`;
+    return;
+  }
+
+  container.innerHTML = transactions
+    .slice(0, 10)
+    .map((tx) => {
+      const icon = escapeHtml(getTxIcon(tx?.type));
+      const label = escapeHtml(getTxLabel(tx?.type));
+      const sign = POSITIVE_TX_TYPES.has(tx?.type) ? "+" : "-";
+      const rawStatus = tx?.status || "";
+      const statusClass = escapeHtml(rawStatus);
+      const statusText = escapeHtml(getStatusLabel(rawStatus));
+      const notesPart = tx?.notes ? `${escapeHtml(tx.notes)} • ` : "";
+      const dateStr = escapeHtml(formatTimestamp(tx?.createdAt));
+      const amountStr = escapeHtml(formatMoney(tx?.amountUsd ?? tx?.amount ?? 0));
+
+      return `
+        <div class="tx-item">
+          <div class="tx-left">
+            <div class="tx-icon" aria-hidden="true">${icon}</div>
+            <div>
+              <div class="tx-title">${label}</div>
+              <div class="tx-sub">${notesPart}${dateStr}</div>
+            </div>
+          </div>
+          <div class="tx-right">
+            <div><strong>${sign}${amountStr}</strong></div>
+            <span class="badge ${statusClass}">${statusText}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderWithdrawalTracker(withdrawals) {
+  const container = document.getElementById("withdrawalTrackerContainer");
+  if (!container) return;
+
+  const noDataLabel = escapeHtml(safeTranslate("noData", "No data available"));
+
+  if (!Array.isArray(withdrawals) || withdrawals.length === 0) {
+    container.innerHTML = `<p class="muted-note">${noDataLabel}</p>`;
+    return;
+  }
+
+  const netLabel = escapeHtml(safeTranslate("netReceiveLabel", "Net:"));
+
+  container.innerHTML = withdrawals
+    .slice(0, 5)
+    .map((wd) => {
+      const currentIdx = STEP_ORDER.findIndex((s) => s.key === wd?.step);
+      const stepsHtml = STEP_ORDER.map((stepObj, idx) => {
+        let cls = "step-pill";
+        if (wd?.status === "completed" || (currentIdx !== -1 && idx < currentIdx)) {
+          cls += " done";
+        } else if (idx === currentIdx) {
+          cls += " current";
+        }
+        const stepLabel = safeTranslate(stepObj.labelKey, stepObj.fallback);
+        return `<div class="${cls}">${escapeHtml(stepLabel)}</div>`;
+      }).join("");
+
+      const rawStatus = wd?.status || "";
+      const statusClass = escapeHtml(rawStatus);
+      const statusText = escapeHtml(getStatusLabel(rawStatus));
+      const amountStr = escapeHtml(formatMoney(wd?.amountUsd ?? wd?.amount ?? 0));
+      const netAmountStr = escapeHtml(formatMoney(wd?.netAmountUsd ?? 0));
+      const addressStr = escapeHtml(wd?.trc20Address || wd?.trc20WalletAddress || "");
+      const dateStr = escapeHtml(formatTimestamp(wd?.createdAt));
+
+      return `
+        <div class="tracker-item">
+          <div class="card-header-row">
+            <strong>${amountStr} (${netLabel} ${netAmountStr})</strong>
+            <span class="badge ${statusClass}">${statusText}</span>
+          </div>
+          <div class="tx-sub">TRC20: ${addressStr} • ${dateStr}</div>
+          <div class="tracker-steps">${stepsHtml}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+export async function refreshWallet(userId, referredBy = "") {
+  try {
+    if (!userId) return null;
+    activeUserId = userId;
+
+    const data = await fetchWalletOverview(userId, referredBy, FORCE_SYNC_OPTIONS);
+    if (!data) return null;
+
+    if (data.botUsername) {
+      activeBotUsername =
+        String(data.botUsername).replace(/^@/, "") || activeBotUsername;
+    }
+    if (data.referral) {
+      setInvitePayloadCache(data.referral);
+    }
+
+    if (data.rules) {
+      updateWalletRulesCache(data.rules);
+      if (data.rules.depositAddress) {
+        const depAddrInput = document.getElementById("depositAddressInput");
+        if (depAddrInput) {
+          depAddrInput.value = data.rules.depositAddress;
+        }
+      }
+      const withdrawAmountInput = document.getElementById("withdrawAmountInput");
+      if (withdrawAmountInput) {
+        updateWithdrawNetPreview(withdrawAmountInput.value, activeWalletRules);
+      }
+    }
+
+    if (Array.isArray(data.deposits)) {
+      cachedDeposits = data.deposits;
+      hasLoadedDeposits = true;
+    }
+    if (Array.isArray(data.withdrawals)) {
+      cachedWithdrawals = data.withdrawals;
+      hasLoadedWithdrawals = true;
+    }
+
+    if (data.budgetRewards) {
+      latestBudgetRewardsPayload = data.budgetRewards;
+    }
+
+    renderBalances(data.wallet);
+    renderBudgetRewardsSection(latestBudgetRewardsPayload, data.wallet || null);
+    renderTransactionsList(data.recentTransactions || data.transactions || []);
+    renderRecentTransactions(data.recentTransactions || []);
+    renderWithdrawalTracker(data.withdrawals || []);
+
+    if (activeHistoryTab === "deposits") {
+      renderDepositsTableRows(cachedDeposits);
+    } else if (activeHistoryTab === "withdrawals") {
+      renderWithdrawalsTableRows(cachedWithdrawals);
+    } else {
+      hideWalletHistoryPanels();
+    }
+
+    try {
+      window.dispatchEvent(
+        new CustomEvent("tgads:live-stats-updated", {
+          detail: data
+        })
+      );
+    } catch {
+      // تجاهل أخطاء الحدث
+    }
+
+    startLiveStatsPolling(userId);
+
+    return data;
+  } catch (err) {
+    notify(err?.message || safeTranslate("walletRefreshFailed", "Failed to refresh wallet data"), "error");
+    return null;
+  }
+}
+
+export async function loadAndRenderWallet(userId) {
+  return refreshWallet(userId);
+}
+
+export function bindReferralEvents(getUserId, getBotUsername) {
+  if (getBotUsername) {
+    resolveBotUsername(getBotUsername);
+  }
+
+  const shareButtons = [
+    document.getElementById("shareReferralLinkBtn"),
+    ...document.querySelectorAll('[data-action="share-referral"]')
+  ].filter(Boolean);
+
+  shareButtons.forEach((btn) => {
+    bindOnceClick(btn, async () => {
+      const uid =
+        (typeof getUserId === "function" ? getUserId() : getUserId) || activeUserId;
+      await triggerReferralShare(uid, getBotUsername);
+    });
+  });
+}
+
+export function bindWalletEvents(getUserId, onRefresh, getBotUsername = "") {
+  const resolveUserId = () =>
+    (typeof getUserId === "function" ? getUserId() : getUserId) || activeUserId;
+  const triggerRefresh = async () => {
+    if (typeof onRefresh === "function") {
+      await onRefresh();
+    } else if (resolveUserId()) {
+      await refreshWallet(resolveUserId());
+    }
+  };
+
+  bindExternalWalletUpdateListener();
+  bindWalletActionPanels();
+  bindWalletHistoryButtons();
+  bindBudgetRewardsEvents(triggerRefresh);
+  bindReferralEvents(resolveUserId, getBotUsername);
+
+  bindOnceClick(document.getElementById("refreshWalletBtn"), () => {
+    triggerRefresh().catch(() => {});
+  });
+
+  bindOnceClick(document.getElementById("copyDepositAddressBtn"), async () => {
+    try {
+      const addr = document.getElementById("depositAddressInput")?.value || "";
+      if (!addr) return;
+      if (typeof copyToClipboard === "function") {
+        await copyToClipboard(addr);
+      } else if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(addr);
+      }
+      notify(safeTranslate("copied", "Copied"), "success");
+    } catch (err) {
+      notify(err?.message || safeTranslate("copyAddressFailed", "Failed to copy address"), "error");
+    }
+  });
+
+  const modal = document.getElementById("depositInstructionsModal");
+  const openBtn = document.getElementById("openDepositInstructionsBtn");
+  const closeBtn = document.getElementById("closeDepositInstructionsBtn");
+
+  if (modal) {
+    bindOnceClick(openBtn, () => modal.classList.remove("hidden"));
+    bindOnceClick(closeBtn, () => modal.classList.add("hidden"));
+  }
+
+  const withdrawAmountInput = document.getElementById("withdrawAmountInput");
+  const netPreview = document.getElementById("withdrawNetPreview");
+  if (withdrawAmountInput && netPreview && !withdrawAmountInput.dataset.bound) {
+    withdrawAmountInput.dataset.bound = "true";
+    updateWithdrawNetPreview(withdrawAmountInput.value, activeWalletRules);
+    withdrawAmountInput.addEventListener("input", () => {
+      updateWithdrawNetPreview(withdrawAmountInput.value, activeWalletRules);
+    });
+  }
+
+  bindFormSubmit("saveTrc20Form", async () => {
+    const uid = resolveUserId();
+    const address = document.getElementById("trc20AddressInput")?.value.trim() || "";
+    if (!address) {
+      throw new Error(safeTranslate("enterValidTrc20Address", "Please enter a valid USDT - TRC20 wallet address"));
+    }
+    await updateTrc20Address(uid, address);
+    notify(safeTranslate("trc20SavedSuccess", "USDT - TRC20 wallet address saved successfully"), "success");
+    await triggerRefresh();
+  });
+
+  bindFormSubmit("depositForm", async (form) => {
+    const uid = resolveUserId();
+    const amountUsd = Number(document.getElementById("depositAmountInput")?.value);
+    const txid = document.getElementById("depositTxidInput")?.value.trim() || "";
+    if (!Number.isFinite(amountUsd) || amountUsd < 10) {
+      throw new Error(safeTranslate("minDepositError", "Minimum deposit is $10.00 via USDT - BEP20"));
+    }
+    if (!txid) {
+      throw new Error(safeTranslate("missingTxidError", "Please enter the transaction ID (TXID)"));
+    }
+    await createDepositRequest(uid, amountUsd, txid);
+    hasLoadedDeposits = false;
+    form.reset();
+    openWalletActionPanel(null);
+    notify(safeTranslate("depositSubmittedSuccess", "Deposit request submitted for admin review"), "success");
+    await triggerRefresh();
+  });
+
+  bindFormSubmit("withdrawForm", async (form) => {
+    const uid = resolveUserId();
+    const amountUsd = Number(document.getElementById("withdrawAmountInput")?.value);
+    const trc20Address = document.getElementById("trc20AddressInput")?.value.trim() || "";
+    const minWithdrawalUsd = resolveMinWithdrawalUsd(activeWalletRules);
+    if (!trc20Address) {
+      throw new Error(safeTranslate("missingTrc20AddressError", "Please save your USDT - TRC20 wallet address first"));
+    }
+    if (!Number.isFinite(amountUsd) || amountUsd < minWithdrawalUsd) {
+      const minFormatted = formatMoney(minWithdrawalUsd);
+      throw new Error(
+        safeTranslate(
+          "minWithdrawError",
+          `Minimum withdrawal is ${minFormatted} via USDT - TRC20`,
+          { min: minFormatted }
+        )
+      );
+    }
+    await createWithdrawalRequest(uid, amountUsd, trc20Address);
+    hasLoadedWithdrawals = false;
+    form.reset();
+    updateWithdrawNetPreview(0, activeWalletRules);
+    openWalletActionPanel(null);
+    notify(safeTranslate("withdrawSubmittedSuccess", "Withdrawal request submitted via USDT - TRC20"), "success");
+    await triggerRefresh();
+  });
+}
+
+export function initWalletModule(ctx) {
+  const uid = ctx && typeof ctx === "object" && ctx.userId ? String(ctx.userId) : "";
+  if (uid) {
+    activeUserId = uid;
+  }
+  if (ctx && typeof ctx === "object" && ctx.botUsername) {
+    resolveBotUsername(ctx.botUsername);
+  }
+  if (ctx && typeof ctx === "object" && ctx.rules) {
+    updateWalletRulesCache(ctx.rules);
+  }
+  if (ctx && typeof ctx === "object" && ctx.user) {
+    renderBalances(ctx.user);
+  }
+
+  hideWalletHistoryPanels();
+  bindWalletEvents(
+    () => activeUserId || uid,
+    () => (activeUserId || uid ? refreshWallet(activeUserId || uid) : Promise.resolve(null)),
+    () => activeBotUsername
+  );
+
+  if (activeUserId || uid) {
+    startLiveStatsPolling(activeUserId || uid);
+    syncLiveWalletStats(activeUserId || uid).catch(() => {});
+  }
+
+  const walletNavBtn = document.querySelector('[data-target="section-wallet"]');
+  if (walletNavBtn && !walletNavBtn.dataset.walletRefreshBound) {
+    walletNavBtn.dataset.walletRefreshBound = "true";
+    walletNavBtn.addEventListener("click", () => {
+      hideWalletHistoryPanels();
+      if (ctx && typeof ctx === "object" && ctx.user) {
+        renderBalances(ctx.user);
+      }
+      const targetUid = activeUserId || uid;
+      if (targetUid) {
+        refreshWallet(targetUid).catch(() => {});
+      }
+    });
+  }
+
+  return {
+    openPanel: openWalletActionPanel,
+    openHistory: toggleWalletHistory,
+    hideHistory: hideWalletHistoryPanels,
+    claimBudgetReward: claimBudgetRewardForCampaign,
+    syncLiveStats: () =>
+      activeUserId || uid ? syncLiveWalletStats(activeUserId || uid) : Promise.resolve(null),
+    renderWallet: () =>
+      activeUserId || uid ? refreshWallet(activeUserId || uid) : Promise.resolve(null)
+  };
+}
+
+export async function initWalletAndReferralModule(userInternalId, botUsername, referredBy = "") {
+  activeUserId = userInternalId;
+  if (botUsername) {
+    resolveBotUsername(botUsername);
+  }
+  const getUid = () => activeUserId || userInternalId;
+  const doRefresh = () => refreshWallet(getUid(), referredBy);
+
+  hideWalletHistoryPanels();
+  bindWalletEvents(getUid, doRefresh, () => activeBotUsername);
+
+  if (!userInternalId) {
+    return null;
+  }
+
+  try {
+    startLiveStatsPolling(userInternalId);
+    await fetchLatestInviteFromServer(userInternalId);
+    return await doRefresh();
+  } catch {
+    return null;
+  }
+}
